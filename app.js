@@ -25,18 +25,51 @@ function read(key) {
   catch { storageWarning = true; return null; }
 }
 function save() {
-  if (session && tourIndex < 0) store(prefix + session.id, JSON.stringify(session));
+  if (!session || tourIndex >= 0) return;
+  // A tab still showing an old trial must not overwrite a restart in another tab.
+  const saved = restore(session.id);
+  if (saved && saved.attempt > session.attempt) {
+    session = saved;
+    render();
+    return;
+  }
+  store(prefix + session.id, JSON.stringify(session));
 }
 function restore(id) {
   if (!/^\d+$/.test(id)) return null;
-  try { return JSON.parse(read(prefix + id)); }
+  try {
+    const saved = JSON.parse(read(prefix + id));
+    if (saved && saved.attempt === undefined) {
+      saved.attempt = 1;
+      for (const row of saved.rows) row.attempt = 1;
+      saved.sent = Object.fromEntries(Object.keys(saved.sent).map(c => ["1/" + c, saved.sent[c]]));
+    }
+    if (saved) {
+      for (const row of saved.rows) row.phase ??= "scored";
+      const [c] = orders[saved.order][saved.block];
+      if (["practice", "ready", "scored"].includes(saved.stage) &&
+          !saved.rows.some(r => r.attempt === saved.attempt && r.condition === c && r.phase === "practice") &&
+          (saved.stage !== "practice" || saved.index !== 0 || saved.feedback !== null)) {
+        // Old sessions did not record practice. Resume their scored progress after all five answers.
+        if (saved.stage === "scored") saved.scoredElapsed = saved.elapsed;
+        Object.assign(saved, {stage: "practice", index: 0, feedback: null, elapsed: 0});
+      }
+    }
+    return saved;
+  }
   catch { return null; }
 }
-function start(id) {
+function start(id, restart = false, code) {
   if (!/^\d+$/.test(id)) return;
-  session = restore(id) || {
+  let saved = restore(id);
+  if (session?.id === id && (!saved || session.attempt > saved.attempt ||
+      (session.attempt === saved.attempt && session.rows.length >= saved.rows.length))) saved = session;
+  if (restart && (!saved || !window.confirm("This will restart all trials from the beginning. Your earlier answers are kept for the researchers. Continue?"))) return;
+  if (code !== undefined) store("pilot_study_code", code);
+  session = saved && !restart ? saved : {
     id, order: Number(id.slice(-1)) % 2 ? 1 : 2, block: 0, stage: "intro",
-    index: 0, feedback: null, elapsed: 0, rows: [], sent: {}
+    index: 0, feedback: null, elapsed: 0, attempt: (saved?.attempt || 0) + 1,
+    rows: saved?.rows || [], sent: saved?.sent || {}
   };
   store(activeKey, id);
   save();
@@ -56,10 +89,11 @@ function header(showBackup) {
 function welcome() {
   return `<section class="panel"><p class="kicker">Student session</p>
     <h1>Compare sign language videos</h1>
-    <p>You do not need to know sign language. Allow 20–30 minutes for the two methods.</p>
+    <p>You do not need to know sign language. Allow 25–35 minutes for the two methods.</p>
     <form id="id-form" class="formbox"><label for="pid">Enter your participant ID</label>
     <input id="pid" name="participant" type="text" inputmode="numeric" pattern="[0-9]+" required autocomplete="off"><label for="scode">Enter the study code from your teacher</label><input id="scode" name="code" type="text" required autocomplete="off">
-    <button type="submit">Start study</button></form>
+    <button type="submit">Start study</button>
+    <button type="submit" name="restart" class="secondary" hidden>Start over</button></form>
     <div class="actions">${btn("How to use (demo)", "demo", true)} <a href="guide.html">Student guide</a></div></section>`;
 }
 function instructions(c) {
@@ -67,7 +101,7 @@ function instructions(c) {
     ? "Watch the target video and the four sentence examples. Click the example that shows the same sentence as the target."
     : "Watch the example on the left and the target on the right. Choose Same if they show the same sentence. Otherwise, choose Different.";
   return `<section class="panel" id="instructions"><p class="kicker">Method ${c}</p><h1>How to compare the videos</h1>
-    <p>${text} Start with ${c === "A" ? "one worked example" : "two worked examples"} and two practice trials. Then answer 24 real trials.</p>
+    <p>${text} Start with ${c === "A" ? "one worked example" : "two worked examples"}. Answer all five practice questions to unlock the 24 real trials.</p>
     ${btn("See worked example", "next")}</section>`;
 }
 function video(id, label) {
@@ -85,7 +119,7 @@ function trialView(c, t, stage, index, feedback) {
   const solved = worked || feedback !== null;
   const correct = correctAnswer(c, t);
   const progress = worked ? `Example ${index + 1} of ${STUDY.worked[c].length}` :
-    practice ? `Practice ${index + 1} of 2` : `Trial ${index + 1} of 24`;
+    practice ? `Practice ${index + 1} of ${STUDY.practice[c].length}` : `Trial ${index + 1} of 24`;
   const heading = c === "A" ? "Choose the matching sentence" : "Do the sentences match?";
   const explanation = worked ? `<p class="task-note">${c === "A" ? "Sentence " + correct + " matches the target." :
     "These videos show " + (t.match ? "the same sentence." : "different sentences.")} Compare hand shape, direction, and the order of movements. Focus on the signs even when the people, clothes, or speed differ.</p>` : "";
@@ -123,7 +157,8 @@ function intervalPage(end, demo = false) {
     <p>${end ? "Thank you. Download a copy of your results for your teacher." : "Rest for a moment. Continue when you are ready for the second method."}</p>
     <div class="status" id="delivery" role="status">${demo ? "Results sent" : deliveryText()}</div>
     <div class="actions">${btn("Download results", "download", !end)}
-    ${end ? btn("Return to welcome", "welcome", true) : btn("Continue to the next method", "next")}</div></section>`;
+    ${end ? btn("Return to welcome", "welcome", true) : btn("Continue to the next method", "next")}
+    ${demo ? "" : btn("Start over", "restart", true)}</div></section>`;
 }
 function render() {
   if (tourIndex >= 0) return renderDemo();
@@ -141,7 +176,10 @@ function render() {
     }
   }
   app.innerHTML = header(session && !["break", "end"].includes(session.stage)) + content;
-  started = session?.stage === "scored" ? performance.now() : null;
+  started = timingAnswer() ? performance.now() : null;
+}
+function timingAnswer() {
+  return ["practice", "scored"].includes(session?.stage) && session.feedback === null;
 }
 function advance() {
   if (!session) return;
@@ -155,9 +193,14 @@ function advance() {
     case "practice":
       if (s.feedback === null) return;
       s.feedback = null;
-      if (++s.index === 2) { s.index = 0; s.stage = "ready"; }
+      if (++s.index === STUDY.practice[c].length) { s.index = 0; s.stage = "ready"; }
       break;
-    case "ready": s.stage = "scored"; break;
+    case "ready":
+      s.stage = "scored";
+      s.index = s.rows.filter(r => r.attempt === s.attempt && r.condition === c && r.phase === "scored").length;
+      s.elapsed = s.scoredElapsed || 0;
+      delete s.scoredElapsed;
+      break;
     case "break": s.block = 1; s.stage = "intro"; break;
     default: return;
   }
@@ -171,31 +214,35 @@ function choose(answer) {
   if (!["practice", "scored"].includes(stage) || session.feedback !== null) return;
   const [c, set] = phase();
   if (!(c === "A" ? ["1", "2", "3", "4"] : ["Same", "Different"]).includes(answer)) return;
+  const t = (stage === "practice" ? STUDY.practice : STUDY.sets[set])[c][index];
+  const seconds = (session.elapsed + Math.max(0, clicked - started)) / 1000;
+  session.rows.push({attempt: session.attempt, phase: stage, order: session.order, condition: c, trial: index + 1,
+    clips_shown: [t.target, ...t.examples].join(" "), answer,
+    correct: Number(answer === correctAnswer(c, t)), seconds: Number(seconds.toFixed(3))});
+  session.elapsed = 0;
   if (stage === "practice") session.feedback = answer;
-  else {
-    const t = STUDY.sets[set][c][index];
-    const seconds = (session.elapsed + Math.max(0, clicked - started)) / 1000;
-    session.rows.push({order: session.order, condition: c, trial: index + 1,
-      clips_shown: [t.target, ...t.examples].join(" "), answer,
-      correct: Number(answer === correctAnswer(c, t)), seconds: Number(seconds.toFixed(3))});
-    session.elapsed = 0;
-    if (++session.index === 24) {
-      session.index = 0;
-      session.stage = session.block === 0 ? "break" : "end";
-    }
+  else if (++session.index === 24) {
+    session.index = 0;
+    session.stage = session.block === 0 ? "break" : "end";
   }
   save();
   render();
   if (["break", "end"].includes(session.stage)) sendComplete();
 }
 function completed(s) {
-  return ["A", "B"].filter(c => s.rows.filter(r => r.condition === c).length === 24);
+  const blocks = new Map();
+  for (const row of s.rows) {
+    const key = row.attempt + "/" + row.condition;
+    if (!blocks.has(key)) blocks.set(key, []);
+    blocks.get(key).push(row);
+  }
+  return [...blocks].filter(([, rows]) => rows.filter(r => r.phase === "scored").length === 24);
 }
 function deliveryText() {
   if (!SHEET_URL) return "Automatic sending is off. Please download your results file.";
   const blocks = completed(session);
-  if (blocks.every(c => session.sent[c])) return "Results sent";
-  if (blocks.some(c => errors.has(session.id + "/" + c))) {
+  if (blocks.every(([key]) => session.sent[key])) return "Results sent";
+  if (blocks.some(([key]) => errors.has(session.id + "/" + key))) {
     return "Sending failed, please download your results file " + btn("Send again", "send", true);
   }
   return "Sending results…";
@@ -207,28 +254,26 @@ function showDelivery() {
 async function sendComplete() {
   if (!SHEET_URL || !session || tourIndex >= 0) return;
   const s = session;
-  await Promise.all(completed(s).map(async c => {
-    const tag = s.id + "/" + c;
-    if (s.sent[c] || pending.has(tag)) return;
+  await Promise.all(completed(s).map(async ([key, rows]) => {
+    const tag = s.id + "/" + key;
+    if (s.sent[key] || pending.has(tag)) return;
     pending.add(tag);
     errors.delete(tag);
     showDelivery();
     try {
-      const rows = s.rows.filter(r => r.condition === c);
       await fetch(SHEET_URL, {method: "POST", mode: "no-cors", headers: {"Content-Type": "text/plain"},
         body: JSON.stringify({annotator: s.id, code: (function(){ try { return localStorage.getItem("pilot_study_code") || ""; } catch { return ""; } })(), rows})});
-      s.sent[c] = true;
-      // Merge into the latest saved rows if a different participant is now active.
-      const latest = session?.id === s.id ? session : restore(s.id);
-      if (latest) { latest.sent[c] = true; store(prefix + s.id, JSON.stringify(latest)); }
+      if (session?.id === s.id) session.sent[key] = true;
+      const latest = restore(s.id);
+      if (latest) { latest.sent[key] = true; store(prefix + s.id, JSON.stringify(latest)); }
     } catch { errors.add(tag); }
     finally { pending.delete(tag); showDelivery(); }
   }));
 }
 function download() {
   if (!session || tourIndex >= 0) return;
-  const cols = ["annotator", "order", "condition", "trial", "clips_shown", "answer", "correct", "seconds"];
-  const lines = session.rows.map(r => [session.id, r.order, r.condition, r.trial, r.clips_shown, r.answer, r.correct, r.seconds].join(","));
+  const cols = ["annotator", "attempt", "phase", "order", "condition", "trial", "clips_shown", "answer", "correct", "seconds"];
+  const lines = session.rows.map(r => [session.id, ...cols.slice(1).map(col => r[col])].join(","));
   const blob = new Blob([[cols.join(","), ...lines, ""].join("\r\n")], {type: "text/csv;charset=utf-8"});
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
@@ -239,7 +284,7 @@ function download() {
 
 const tourSteps = [
   ["welcome", "#id-form", "Enter the number your teacher gives you. Then choose Start study."],
-  ["intro", "#instructions", "Read how the method works. You will see worked examples and try two practice questions."],
+  ["intro", "#instructions", "Read how the method works. You will see worked examples and answer five required practice questions."],
   ["A", "#target", "This is the target. Watch its hand shapes and movements."],
   ["A", "#examples", "Compare the target with these four sentence examples. All videos repeat."],
   ["A", "#answer-" + correctAnswer("A", STUDY.worked.A[0]), "Click the matching sentence. The demo selects it for you."],
@@ -340,9 +385,17 @@ tour.addEventListener("click", e => {
 });
 window.addEventListener("resize", placeCallout);
 window.addEventListener("scroll", placeCallout, {passive: true});
+app.addEventListener("input", e => {
+  if (tourIndex < 0 && e.target.id === "pid") {
+    e.target.form.elements.restart.hidden = !restore(e.target.value.trim());
+  }
+});
 app.addEventListener("submit", e => {
   e.preventDefault();
-  if (tourIndex < 0 && e.target.id === "id-form") { try { localStorage.setItem("pilot_study_code", e.target.elements.code.value.trim()); } catch {} start(e.target.elements.participant.value.trim()); }
+  if (tourIndex < 0 && e.target.id === "id-form") {
+    start(e.target.elements.participant.value.trim(), e.submitter?.name === "restart",
+      e.target.elements.code.value.trim());
+  }
 });
 app.addEventListener("click", e => {
   const b = e.target.closest("button");
@@ -352,19 +405,20 @@ app.addEventListener("click", e => {
   else if (b.dataset.act === "download") download();
   else if (b.dataset.act === "send") sendComplete();
   else if (b.dataset.act === "demo") beginDemo();
+  else if (b.dataset.act === "restart" && ["break", "end"].includes(session?.stage)) start(session.id, true);
   else if (b.dataset.act === "welcome") {
     session = null; store(activeKey, ""); render();
   }
 });
 window.addEventListener("pagehide", () => {
-  if (session?.stage === "scored" && started !== null) {
+  if (timingAnswer() && started !== null) {
     session.elapsed += Math.max(0, performance.now() - started);
     started = null;
     save();
   }
 });
 window.addEventListener("pageshow", () => {
-  if (session?.stage === "scored" && started === null) started = performance.now();
+  if (timingAnswer() && started === null) started = performance.now();
 });
 session = restore(read(activeKey) || "");
 render();
