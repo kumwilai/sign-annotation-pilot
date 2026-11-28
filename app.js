@@ -65,12 +65,13 @@ function start(id, restart = false, code) {
   if (session?.id === id && (!saved || session.attempt > saved.attempt ||
       (session.attempt === saved.attempt && session.rows.length >= saved.rows.length))) saved = session;
   if (restart && (!saved || !window.confirm("This will restart all trials from the beginning. Your earlier answers are kept for the researchers. Continue?"))) return;
-  if (code !== undefined) store("pilot_study_code", code);
   session = saved && !restart ? saved : {
     id, order: Number(id.slice(-1)) % 2 ? 1 : 2, block: 0, stage: "intro",
     index: 0, feedback: null, elapsed: 0, attempt: (saved?.attempt || 0) + 1,
     rows: saved?.rows || [], sent: saved?.sent || {}
   };
+  session.studyCode = code ?? saved?.studyCode ?? "";
+  session.verifiedSheet = code !== undefined ? SHEET_URL : saved?.verifiedSheet;
   store(activeKey, id);
   save();
   render();
@@ -92,7 +93,7 @@ function welcome() {
     <p>You do not need to know sign language. Allow 25–35 minutes for the two methods.</p>
     <form id="id-form" class="formbox"><label for="pid">Enter your participant ID</label>
     <input id="pid" name="participant" type="text" inputmode="numeric" pattern="[0-9]+" required autocomplete="off"><label for="scode">Enter the study code from your teacher</label><input id="scode" name="code" type="text" required autocomplete="off">
-    <button type="submit">Start study</button>
+    <p id="code-status" role="status" hidden></p><button type="submit">Start study</button>
     <button type="submit" name="restart" class="secondary" hidden>Start over</button></form>
     <div class="actions">${btn("How to use (demo)", "demo", true)} <a href="guide.html">Student guide</a></div></section>`;
 }
@@ -105,7 +106,7 @@ function instructions(c) {
     ${btn("See worked example", "next")}</section>`;
 }
 function video(id, label) {
-  return `<video aria-label="${label}" src="clips/${id}.mp4" preload="auto" autoplay muted loop playsinline disablepictureinpicture></video>`;
+  return `<video aria-label="${label}" preload="auto" autoplay muted loop playsinline disablepictureinpicture><source src="clips/${id}.webm" type="video/webm"><source src="clips/${id}.mp4" type="video/mp4"></video>`;
 }
 function card(id, title, focus) {
   return `<div class="clip" id="${focus}"><span class="caption">${title}</span>${video(id, title)}</div>`;
@@ -154,8 +155,8 @@ function ready(c) {
 function intervalPage(end, demo = false) {
   return `<section class="panel"><p class="kicker">${end ? "Both methods complete" : "First method complete"}</p>
     <h1 id="interval-title">${end ? "Study finished" : "Take a short break"}</h1>
-    <p>${end ? "Thank you. Download a copy of your results for your teacher." : "Rest for a moment. Continue when you are ready for the second method."}</p>
-    <div class="status" id="delivery" role="status">${demo ? "Results sent" : deliveryText()}</div>
+    <p>${end ? "Thank you. Please also download your results file for your teacher." : "Rest for a moment. Continue when you are ready for the second method."}</p>
+    <div class="status" id="delivery" role="status">${demo ? "Results submitted" : deliveryText()}</div>
     <div class="actions">${btn("Download results", "download", !end)}
     ${end ? btn("Return to welcome", "welcome", true) : btn("Continue to the next method", "next")}
     ${demo ? "" : btn("Start over", "restart", true)}</div></section>`;
@@ -241,7 +242,7 @@ function completed(s) {
 function deliveryText() {
   if (!SHEET_URL) return "Automatic sending is off. Please download your results file.";
   const blocks = completed(session);
-  if (blocks.every(([key]) => session.sent[key])) return "Results sent";
+  if (blocks.every(([key]) => session.sent[key])) return "Results submitted";
   if (blocks.some(([key]) => errors.has(session.id + "/" + key))) {
     return "Sending failed, please download your results file " + btn("Send again", "send", true);
   }
@@ -252,7 +253,7 @@ function showDelivery() {
   if (el && tourIndex < 0 && session) el.innerHTML = deliveryText();
 }
 async function sendComplete() {
-  if (!SHEET_URL || !session || tourIndex >= 0) return;
+  if (!SHEET_URL || session?.verifiedSheet !== SHEET_URL || tourIndex >= 0) return;
   const s = session;
   await Promise.all(completed(s).map(async ([key, rows]) => {
     const tag = s.id + "/" + key;
@@ -262,7 +263,7 @@ async function sendComplete() {
     showDelivery();
     try {
       await fetch(SHEET_URL, {method: "POST", mode: "no-cors", headers: {"Content-Type": "text/plain"},
-        body: JSON.stringify({annotator: s.id, code: (function(){ try { return localStorage.getItem("pilot_study_code") || ""; } catch { return ""; } })(), rows})});
+        body: JSON.stringify({annotator: s.id, code: s.studyCode, rows})});
       if (session?.id === s.id) session.sent[key] = true;
       const latest = restore(s.id);
       if (latest) { latest.sent[key] = true; store(prefix + s.id, JSON.stringify(latest)); }
@@ -390,12 +391,37 @@ app.addEventListener("input", e => {
     e.target.form.elements.restart.hidden = !restore(e.target.value.trim());
   }
 });
-app.addEventListener("submit", e => {
+app.addEventListener("submit", async e => {
   e.preventDefault();
-  if (tourIndex < 0 && e.target.id === "id-form") {
-    start(e.target.elements.participant.value.trim(), e.submitter?.name === "restart",
-      e.target.elements.code.value.trim());
+  const form = e.target;
+  if (tourIndex >= 0 || form.id !== "id-form" || form.inert) return;
+  const id = form.elements.participant.value.trim();
+  const restart = e.submitter?.name === "restart";
+  const code = form.elements.code.value.trim();
+  if (SHEET_URL) {
+    const status = form.querySelector("#code-status");
+    status.hidden = false;
+    status.textContent = "Checking study code…";
+    form.inert = true;
+    try {
+      const response = await fetch(SHEET_URL + "?check=" + encodeURIComponent(code));
+      if (!response.ok) throw Error();
+      const reply = (await response.text()).trim();
+      if (reply === "bad") {
+        status.textContent = "This study code is not correct. Please check it with your teacher.";
+        return;
+      }
+      if (reply !== "ok") throw Error();
+    } catch {
+      status.textContent = "Cannot check the study code right now. Check your internet connection and try again.";
+      return;
+    } finally {
+      form.inert = false;
+    }
+    if (!form.isConnected) return;
+    status.hidden = true;
   }
+  start(id, restart, code);
 });
 app.addEventListener("click", e => {
   const b = e.target.closest("button");
@@ -421,5 +447,6 @@ window.addEventListener("pageshow", () => {
   if (timingAnswer() && started === null) started = performance.now();
 });
 session = restore(read(activeKey) || "");
+if (session && SHEET_URL && session.verifiedSheet !== SHEET_URL) session = null;
 render();
 if (session && ["break", "end"].includes(session.stage)) sendComplete();
